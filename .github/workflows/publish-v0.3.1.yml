@@ -1,0 +1,133 @@
+# One-off: builds Sylphe 0.3.1 for Mac (Apple silicon, Intel) and Windows on a Mac runner, checks
+# the builds, and publishes them as the latest release. The branch that holds this file and the
+# build kit is reset to main once the release is up; the release's tag points at main.
+name: Publish Sylphe v0.3.1
+
+on:
+  push:
+    branches: [claude/project-thread-3mr53q]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: "0.3.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Stop if v0.3.1 is already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$VERSION already exists"; exit 1
+          fi
+
+      - name: Rosetta (the NSIS compiler for the Windows installer is an Intel program)
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true && echo "Rosetta works"
+
+      - name: Unpack the build kit
+        run: |
+          mkdir kit
+          tar -xzf staging/kit.tar.gz -C kit
+          test "$(node -p "require('./kit/package.json').version")" = "$VERSION"
+
+      - name: Call-audio helper from v0.2.0 (its source has not changed since)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/v020.dmg" "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.2.0/Sylphe-mac-apple-silicon.dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/v020" "$RUNNER_TEMP/v020.dmg"
+          mkdir -p kit/.cache
+          cp "$RUNNER_TEMP/v020/Sylphe.app/Contents/Resources/syscap" kit/.cache/syscap
+          lipo -info kit/.cache/syscap
+          hdiutil detach "$RUNNER_TEMP/v020"
+
+      - name: Install
+        working-directory: kit
+        run: npm ci --no-audit --no-fund
+
+      - name: Mac disk images
+        working-directory: kit
+        run: node scripts/package.mjs mac
+
+      - name: Windows installer
+        working-directory: kit
+        run: node scripts/package.mjs win
+
+      - name: Check the builds
+        working-directory: kit/dist
+        run: |
+          set -euo pipefail
+          ls -la
+          for name in Sylphe-mac-apple-silicon Sylphe-mac-intel; do
+            echo "== $name"
+            hdiutil verify "$name.dmg"
+            mp="$RUNNER_TEMP/$name"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mp" "$name.dmg"
+            app="$mp/Sylphe.app"
+            test -L "$mp/Applications"
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = "com.hamidali.interview-copilot"
+            test "$(node -p "require('$app/Contents/Resources/app/package.json').version")" = "$VERSION"
+            test "$(node -p "require('$app/Contents/Resources/app/config.json').server")" = "https://sylphe.app"
+            # This release's changes are inside: the window's new minimum and the resume fill.
+            grep -q "WIN_MIN = { width: 380, height: 520 }" "$app/Contents/Resources/app/main.js"
+            grep -q "fillProfileFromDocument" "$app/Contents/Resources/app/core.js"
+            exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")"
+            lipo -archs "$exe"
+            lipo -archs "$app/Contents/Resources/syscap"
+            ls "$app/Contents/Resources/app/node_modules/@koromix"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --verify --verbose=2 "$app/Contents/Resources/syscap"
+            if [ "$name" = "Sylphe-mac-apple-silicon" ]; then
+              # This runner is Apple silicon: start the app's own Electron and load the native bridge.
+              ELECTRON_RUN_AS_NODE=1 "$exe" -e "
+                const k = require('$app/Contents/Resources/app/node_modules/koffi');
+                const u = require('$app/Contents/Resources/app/updates.js');
+                const c = require('$app/Contents/Resources/app/core.js');
+                if (typeof k.load !== 'function') throw new Error('koffi did not load');
+                if (!u.newer('0.3.1', '0.3.0')) throw new Error('version compare');
+                if (typeof c.fillProfileFromDocument !== 'function') throw new Error('resume fill missing');
+                console.log('runs: electron', process.versions.electron, process.arch);
+              "
+            fi
+            hdiutil detach "$mp"
+          done
+          echo "== Windows"
+          python3 - <<'PY'
+          data = open('Sylphe-windows-setup.exe', 'rb').read()
+          assert data[:2] == b'MZ', 'not a Windows program'
+          assert '0.3.1'.encode('utf-16le') in data, 'version 0.3.1 not in the installer'
+          print('Windows installer', round(len(data) / 1e6), 'MB, version 0.3.1')
+          PY
+          shasum -a 256 *.dmg *.exe
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
+            --title "Sylphe v$VERSION" \
+            --notes-file staging/NOTES.md \
+            --latest \
+            kit/dist/Sylphe-mac-apple-silicon.dmg \
+            kit/dist/Sylphe-mac-intel.dmg \
+            kit/dist/Sylphe-windows-setup.exe
+          curl -sS -o /dev/null -w "latest -> %{redirect_url}\n" "https://github.com/$GITHUB_REPOSITORY/releases/latest"
