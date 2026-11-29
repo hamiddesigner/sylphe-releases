@@ -157,14 +157,14 @@ jobs:
           await new Promise((r) => setTimeout(r, 3000));
           const state = JSON.parse(await ev(`JSON.stringify({ view: [...document.querySelectorAll('.view.on')].map((v) => v.id), buttons: [...document.querySelectorAll('button')].filter((b) => !b.hidden && b.offsetParent).map((b) => b.id), account: null })`));
           state.account = await ev(`window.api.accountState().then((s) => s.signInRequired)`);
-          // Opened from the disk image: it must not try to update itself there, and says to move it to Applications.
+          // Opened from the disk image (mounted read-only here, outside /Volumes): it must not try to update itself there, and says why.
           state.update = await ev(`window.api.updateInfo().then((u) => ({ inApp: u.inApp, why: u.why }))`);
           console.log('signed out, the app shows:', JSON.stringify(state));
           ws.close();
           if (state.view.join() !== 'v-signin') throw new Error('signed out, the app is not on Welcome');
           if (state.account !== true) throw new Error('the app does not ask for an account');
           if (state.buttons.sort().join() !== 'hClose,signinBtn,signupBtn') throw new Error('more than Sign in / Create an account / Quit on screen');
-          if (state.update?.inApp !== false || !/Applications/.test(state.update?.why || '')) throw new Error('run from the disk image, the app offers to update itself');
+          if (state.update?.inApp !== false || !state.update?.why) throw new Error('run from the disk image, the app offers to update itself');
           JS
               node "$RUNNER_TEMP/screen.mjs" || { cat "$RUNNER_TEMP/app.log"; kill $pid 2>/dev/null; exit 1; }
               kill $pid 2>/dev/null || true; sleep 2
