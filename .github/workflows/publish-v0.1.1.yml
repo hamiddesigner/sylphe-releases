@@ -1,0 +1,182 @@
+# One-off: builds Sylphe 0.1.1 for Mac (Apple silicon, Intel) and Windows on a Mac runner, checks
+# the builds (including opening the Mac app signed out and reading its screen), and publishes them
+# as the latest release. The branch that holds this file and the build kit is reverted afterwards.
+name: Publish Sylphe v0.1.1
+
+on:
+  push:
+    branches: [claude/project-thread-3mr53q]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: "0.1.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Stop if v0.1.1 is already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$VERSION already exists"; exit 1
+          fi
+
+      - name: Rosetta (the NSIS compiler for the Windows installer is an Intel program)
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true && echo "Rosetta works"
+
+      - name: Unpack the build kit
+        run: |
+          mkdir kit
+          tar -xzf staging/kit.tar.gz -C kit
+          test "$(node -p "require('./kit/package.json').version")" = "$VERSION"
+
+      - name: Call-audio helper from v0.1.0 (its source has not changed since v0.2.0)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/v010.dmg" "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.1.0/Sylphe-mac-apple-silicon.dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/v010" "$RUNNER_TEMP/v010.dmg"
+          mkdir -p kit/.cache
+          cp "$RUNNER_TEMP/v010/Sylphe.app/Contents/Resources/syscap" kit/.cache/syscap
+          lipo -info kit/.cache/syscap
+          hdiutil detach "$RUNNER_TEMP/v010"
+
+      - name: Install
+        working-directory: kit
+        run: npm ci --no-audit --no-fund
+
+      - name: Mac disk images
+        working-directory: kit
+        run: node scripts/package.mjs mac
+
+      - name: Windows installer
+        working-directory: kit
+        run: node scripts/package.mjs win
+
+      - name: Check the builds
+        working-directory: kit/dist
+        run: |
+          set -euo pipefail
+          ls -la
+          # The disk image helper from the build step can still be busy ("Resource temporarily
+          # unavailable"), so give hdiutil a few tries.
+          retry() { for i in 1 2 3 4 5 6; do "$@" && return 0; echo "retry $i: $*"; sleep $((i * 5)); done; return 1; }
+          for name in Sylphe-mac-apple-silicon Sylphe-mac-intel; do
+            echo "== $name"
+            retry hdiutil verify "$name.dmg"
+            mp="$RUNNER_TEMP/$name"
+            retry hdiutil attach -nobrowse -readonly -mountpoint "$mp" "$name.dmg"
+            app="$mp/Sylphe.app"
+            test -L "$mp/Applications"
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = "com.hamidali.interview-copilot"
+            test "$(node -p "require('$app/Contents/Resources/app/package.json').version")" = "$VERSION"
+            test "$(node -p "require('$app/Contents/Resources/app/config.json').server")" = "https://sylphe.app"
+            # This release's changes are inside: the program is named Sylphe, a copy not started from
+            # source needs an account, the sign-in check fails closed, and Text size reaches every view.
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")" = "Sylphe"
+            test -x "$app/Contents/MacOS/Sylphe"
+            test ! -e "$app/Contents/MacOS/Electron"
+            grep -q "const PACKAGED = app.isPackaged || !process.defaultApp;" "$app/Contents/Resources/app/main.js"
+            grep -q "ipcMain.handle('account:state'" "$app/Contents/Resources/app/main.js"
+            grep -q "font-size: calc(13px \* var(--ts)); line-height: calc(19px \* var(--ts))" "$app/Contents/Resources/app/styles.css"
+            grep -q "Welcome to Sylphe" "$app/Contents/Resources/app/index.html"
+            exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")"
+            lipo -archs "$exe"
+            lipo -archs "$app/Contents/Resources/syscap"
+            ls "$app/Contents/Resources/app/node_modules/@koromix"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --verify --verbose=2 "$app/Contents/Resources/syscap"
+            if [ "$name" = "Sylphe-mac-apple-silicon" ]; then
+              # This runner is Apple silicon: start the app's own Electron and load the native bridge.
+              ELECTRON_RUN_AS_NODE=1 "$exe" -e "
+                const k = require('$app/Contents/Resources/app/node_modules/koffi');
+                const u = require('$app/Contents/Resources/app/updates.js');
+                const c = require('$app/Contents/Resources/app/core.js');
+                if (typeof k.load !== 'function') throw new Error('koffi did not load');
+                if (!u.newer('0.1.1', '0.1.0') || u.newer('0.1.1', '0.3.1')) throw new Error('version compare');
+                if (typeof c.fillProfileFromDocument !== 'function') throw new Error('resume fill missing');
+                console.log('runs: electron', process.versions.electron, process.arch);
+              "
+              # Open the real app with no account on this runner and read its screen through the
+              # Chromium debugger (screenshots can't see it: it is hidden from screen capture).
+              "$exe" --remote-debugging-port=9229 > "$RUNNER_TEMP/app.log" 2>&1 &
+              pid=$!
+              for i in $(seq 1 30); do curl -sf http://127.0.0.1:9229/json/list > "$RUNNER_TEMP/targets.json" && grep -q index.html "$RUNNER_TEMP/targets.json" && break; sleep 1; done
+              cat > "$RUNNER_TEMP/screen.mjs" <<'JS'
+          const list = await (await fetch('http://127.0.0.1:9229/json/list')).json();
+          const page = list.find((t) => t.type === 'page' && /index\.html/.test(t.url));
+          if (!page) throw new Error('the main window did not open');
+          const ws = new WebSocket(page.webSocketDebuggerUrl);
+          let n = 0; const wait = new Map();
+          ws.onmessage = (m) => { const d = JSON.parse(m.data); if (wait.has(d.id)) { wait.get(d.id)(d); wait.delete(d.id); } };
+          await new Promise((r) => { ws.onopen = r; });
+          const ev = (expression) => new Promise((r) => { const id = ++n; wait.set(id, (d) => r(d.result.result.value)); ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } })); });
+          await new Promise((r) => setTimeout(r, 3000));
+          const state = JSON.parse(await ev(`JSON.stringify({ view: [...document.querySelectorAll('.view.on')].map((v) => v.id), buttons: [...document.querySelectorAll('button')].filter((b) => !b.hidden && b.offsetParent).map((b) => b.id), account: null })`));
+          state.account = await ev(`window.api.accountState().then((s) => s.signInRequired)`);
+          console.log('signed out, the app shows:', JSON.stringify(state));
+          ws.close();
+          if (state.view.join() !== 'v-signin') throw new Error('signed out, the app is not on Welcome');
+          if (state.account !== true) throw new Error('the app does not ask for an account');
+          if (state.buttons.sort().join() !== 'hClose,signinBtn,signupBtn') throw new Error('more than Sign in / Create an account / Quit on screen');
+          JS
+              node "$RUNNER_TEMP/screen.mjs" || { cat "$RUNNER_TEMP/app.log"; kill $pid 2>/dev/null; exit 1; }
+              kill $pid 2>/dev/null || true; sleep 2
+            fi
+            retry hdiutil detach "$mp"
+          done
+          echo "== Windows"
+          python3 - <<'PY'
+          data = open('Sylphe-windows-setup.exe', 'rb').read()
+          assert data[:2] == b'MZ', 'not a Windows program'
+          assert '0.1.1'.encode('utf-16le') in data, 'version 0.1.1 not in the installer'
+          print('Windows installer', round(len(data) / 1e6), 'MB, version 0.1.1')
+          PY
+          shasum -a 256 *.dmg *.exe
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
+            --title "Sylphe v$VERSION" \
+            --notes-file staging/NOTES.md \
+            --latest \
+            kit/dist/Sylphe-mac-apple-silicon.dmg \
+            kit/dist/Sylphe-mac-intel.dmg \
+            kit/dist/Sylphe-windows-setup.exe
+          curl -sS -o /dev/null -w "latest -> %{redirect_url}\n" "https://github.com/$GITHUB_REPOSITORY/releases/latest"
+
+      - name: Check the downloads point at v0.1.1
+        run: |
+          set -uo pipefail
+          R="$GITHUB_REPOSITORY"
+          loc=$(curl -sS -o /dev/null -w "%{redirect_url}" "https://github.com/$R/releases/latest")
+          echo "latest -> $loc"
+          case "$loc" in */tag/v$VERSION) ;; *) echo "latest is not v$VERSION"; exit 1;; esac
+          for f in Sylphe-mac-apple-silicon.dmg Sylphe-mac-intel.dmg Sylphe-windows-setup.exe; do
+            to=$(curl -sS -o /dev/null -w "%{redirect_url}" "https://github.com/$R/releases/latest/download/$f")
+            echo "$f -> $to"
+            case "$to" in */download/v$VERSION/$f) ;; *) echo "$f does not point at v$VERSION"; exit 1;; esac
+            code=$(curl -sSL -r 0-99 -o /dev/null -w "%{http_code}" "$to"); echo "  file answers $code"
+            case "$code" in 200|206) ;; *) exit 1;; esac
+          done
