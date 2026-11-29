@@ -78,11 +78,14 @@ jobs:
         run: |
           set -euo pipefail
           ls -la
+          # The disk image helper from the build step can still be busy ("Resource temporarily
+          # unavailable"), so give hdiutil a few tries.
+          retry() { for i in 1 2 3 4 5 6; do "$@" && return 0; echo "retry $i: $*"; sleep $((i * 5)); done; return 1; }
           for name in Sylphe-mac-apple-silicon Sylphe-mac-intel; do
             echo "== $name"
-            hdiutil verify "$name.dmg"
+            retry hdiutil verify "$name.dmg"
             mp="$RUNNER_TEMP/$name"
-            hdiutil attach -nobrowse -readonly -mountpoint "$mp" "$name.dmg"
+            retry hdiutil attach -nobrowse -readonly -mountpoint "$mp" "$name.dmg"
             app="$mp/Sylphe.app"
             test -L "$mp/Applications"
             test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
@@ -114,7 +117,7 @@ jobs:
                 console.log('runs: electron', process.versions.electron, process.arch);
               "
             fi
-            hdiutil detach "$mp"
+            retry hdiutil detach "$mp"
           done
           echo "== Windows"
           python3 - <<'PY'
