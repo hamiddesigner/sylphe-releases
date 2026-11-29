@@ -199,7 +199,12 @@ jobs:
         run: |
           set -uo pipefail
           R="$GITHUB_REPOSITORY"
-          loc=$(curl -sS -o /dev/null -w "%{redirect_url}" "https://github.com/$R/releases/latest")
+          # GitHub's "latest" redirect can take a minute to move to the new release (v0.1.4 run 46324873332).
+          for i in $(seq 1 12); do
+            loc=$(curl -sS -o /dev/null -w "%{redirect_url}" "https://github.com/$R/releases/latest")
+            case "$loc" in */tag/v$VERSION) break;; esac
+            sleep 10
+          done
           echo "latest -> $loc"
           case "$loc" in */tag/v$VERSION) ;; *) echo "latest is not v$VERSION"; exit 1;; esac
           for f in Sylphe-mac-apple-silicon.dmg Sylphe-mac-intel.dmg Sylphe-windows-setup.exe; do
