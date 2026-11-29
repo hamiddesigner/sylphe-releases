@@ -63,7 +63,17 @@ jobs:
 
       - name: Mac disk images
         working-directory: kit
-        run: node scripts/package.mjs mac
+        # hdiutil create sometimes fails while macOS's disk image helper is still busy (run 46234612199:
+        # the Intel image failed, an orphaned diskimages-helper was left behind). Give it up to 3 tries,
+        # starting each one clean.
+        run: |
+          for i in 1 2 3; do
+            node scripts/package.mjs mac && exit 0
+            echo "Mac build try $i failed; disk images attached right now:"; hdiutil info || true
+            rm -rf dist/dmg-* dist/mac-* dist/Sylphe-mac-*.dmg
+            sleep $((i * 20))
+          done
+          exit 1
 
       - name: Windows installer
         working-directory: kit
